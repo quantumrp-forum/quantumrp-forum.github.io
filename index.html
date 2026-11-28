@@ -950,28 +950,25 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import {
-            getFirestore,
-            doc,
-            setDoc,
-            updateDoc,
-            deleteDoc,
-            getDocs,
-            onSnapshot,
-            collection
-        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+            getDatabase,
+            ref,
+            set,
+            remove,
+            get,
+            onValue
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-database.js";
 
         // ============================================================
-        // Safe In-Memory Session Store (No localStorage dependency)
+        // Safe In-Memory Session Store & Live Firebase Realtime DB
         // ============================================================
         let currentSessionUsername = null;
         let currentRoute = { view: 'home', id: null };
         let cloudReady = false;
-        let firestoreDb = null;
-        let firebaseUser = null;
+        let rtdb = null;
 
-        const appId = typeof __app_id !== 'undefined' ? __app_id : 'quantum-rp-en1-forum';
+        const RTDB_URL = "https://quantumrp-forum-default-rtdb.asia-southeast1.firebasedatabase.app";
+        const BASE_PATH = "quantum_rp_en1_forum";
 
         // ============================================================
         // Default Clean State (English Server #1 Only, Zero Old Posts)
@@ -1033,18 +1030,15 @@
         let db = createDefaultDB();
 
         // ============================================================
-        // Firestore Public Collection Helpers (Rule 1 Strict Paths)
+        // Firebase Realtime Database Helpers (Live Sync Across Devices)
         // ============================================================
-        function pubCol(name) {
-            return collection(firestoreDb, 'artifacts', appId, 'public', 'data', name);
-        }
-
-        function pubDoc(name, id) {
-            return doc(firestoreDb, 'artifacts', appId, 'public', 'data', name, String(id));
+        function dbRef(colName, docId = null) {
+            const path = docId ? `${BASE_PATH}/${colName}/${docId}` : `${BASE_PATH}/${colName}`;
+            return ref(rtdb, path);
         }
 
         function safeDocId(str) {
-            return encodeURIComponent(String(str).trim().toLowerCase()).replace(/%/g, '_');
+            return encodeURIComponent(String(str).trim().toLowerCase()).replace(/[.%$#\[\]]/g, '_');
         }
 
         function setSyncBadge(state, label) {
@@ -1056,96 +1050,80 @@
         }
 
         // ============================================================
-        // Initialize Firebase Auth & Real-Time Firestore Listeners
+        // Initialize Firebase Realtime Database & Real-Time Listeners
         // ============================================================
         async function initCloudSync() {
             try {
-                if (typeof __firebase_config === 'undefined' || !__firebase_config) {
-                    setSyncBadge('offline', 'Local Session');
-                    return;
-                }
-
-                const firebaseConfig = JSON.parse(__firebase_config);
-                const app = initializeApp(firebaseConfig);
-                const auth = getAuth(app);
-                firestoreDb = getFirestore(app);
-
-                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-                    const cred = await signInWithCustomToken(auth, __initial_auth_token);
-                    firebaseUser = cred.user;
-                } else {
-                    const cred = await signInAnonymously(auth);
-                    firebaseUser = cred.user;
-                }
-
-                if (!firebaseUser) {
-                    setSyncBadge('offline', 'Auth Offline');
-                    return;
-                }
+                const app = initializeApp({ databaseURL: RTDB_URL });
+                rtdb = getDatabase(app);
 
                 await seedInitialCloudDataIfEmpty();
                 attachRealtimeListeners();
                 cloudReady = true;
                 setSyncBadge('live', 'Live Sync');
             } catch (err) {
-                console.error('Cloud sync initialization fallback:', err);
-                setSyncBadge('offline', 'Local Mode');
+                console.error('Realtime DB initialization error:', err);
+                setSyncBadge('offline', 'Local Session');
             }
         }
 
         async function seedInitialCloudDataIfEmpty() {
-            if (!firebaseUser) return;
             const defaults = createDefaultDB();
 
             // 1. Seed Roles if empty
-            const rolesSnap = await getDocs(pubCol('qrp_roles'));
-            if (rolesSnap.empty) {
+            const rolesSnap = await get(dbRef('qrp_roles'));
+            if (!rolesSnap.exists()) {
                 for (const r of defaults.roles) {
-                    await setDoc(pubDoc('qrp_roles', safeDocId(r.name)), r);
+                    await set(dbRef('qrp_roles', safeDocId(r.name)), r);
                 }
             }
 
             // 2. Seed Root Admin (Project Manager) if missing
-            const usersSnap = await getDocs(pubCol('qrp_users'));
-            const hasAdmin = usersSnap.docs.some(d => (d.data().username || '').toLowerCase() === 'admin');
+            const usersSnap = await get(dbRef('qrp_users'));
+            const usersVal = usersSnap.exists() ? usersSnap.val() : {};
+            const hasAdmin = Object.values(usersVal).some(u => (u.username || '').toLowerCase() === 'admin');
             if (!hasAdmin) {
-                await setDoc(pubDoc('qrp_users', 'admin'), defaults.users[0]);
+                await set(dbRef('qrp_users', 'admin'), defaults.users[0]);
             }
 
             // 3. Seed Categories if empty
-            const catsSnap = await getDocs(pubCol('qrp_categories'));
-            if (catsSnap.empty) {
+            const catsSnap = await get(dbRef('qrp_categories'));
+            if (!catsSnap.exists()) {
                 for (const c of defaults.categories) {
-                    await setDoc(pubDoc('qrp_categories', c.id), c);
+                    await set(dbRef('qrp_categories', c.id), c);
                 }
             }
 
             // 4. Seed Tags if empty
-            const tagsSnap = await getDocs(pubCol('qrp_tags'));
-            if (tagsSnap.empty) {
+            const tagsSnap = await get(dbRef('qrp_tags'));
+            if (!tagsSnap.exists()) {
                 for (const t of defaults.tags) {
-                    await setDoc(pubDoc('qrp_tags', safeDocId(t.name)), t);
+                    await set(dbRef('qrp_tags', safeDocId(t.name)), t);
                 }
             }
         }
 
         function attachRealtimeListeners() {
-            if (!firebaseUser) return;
-
             // Categories Listener
-            onSnapshot(pubCol('qrp_categories'), (snap) => {
-                const list = snap.docs.map(d => d.data());
-                list.sort((a, b) => (a.order || 99) - (b.order || 99));
-                if (list.length > 0) db.categories = list;
+            onValue(dbRef('qrp_categories'), (snap) => {
+                if (snap.exists()) {
+                    const list = Object.values(snap.val()).map(c => ({
+                        ...c,
+                        nodes: Array.isArray(c.nodes) ? c.nodes : (c.nodes ? Object.values(c.nodes) : [])
+                    }));
+                    list.sort((a, b) => (a.order || 99) - (b.order || 99));
+                    if (list.length > 0) db.categories = list;
+                }
                 renderChrome();
                 renderPage();
-            }, (err) => console.error('Categories snapshot error:', err));
+            }, (err) => console.error('Categories sync error:', err));
 
             // Users Listener
-            onSnapshot(pubCol('qrp_users'), (snap) => {
-                const list = snap.docs.map(d => d.data());
-                if (list.length > 0) db.users = list;
-                // Check if active logged-in user got banned or role-updated remotely
+            onValue(dbRef('qrp_users'), (snap) => {
+                if (snap.exists()) {
+                    const list = Object.values(snap.val());
+                    if (list.length > 0) db.users = list;
+                }
                 if (currentSessionUsername) {
                     const active = db.users.find(u => u.username.toLowerCase() === currentSessionUsername.toLowerCase());
                     if (!active || active.banned) {
@@ -1155,53 +1133,59 @@
                 }
                 renderChrome();
                 renderPage();
-            }, (err) => console.error('Users snapshot error:', err));
+            }, (err) => console.error('Users sync error:', err));
 
             // Roles Listener
-            onSnapshot(pubCol('qrp_roles'), (snap) => {
-                const list = snap.docs.map(d => d.data());
-                list.sort((a, b) => (b.rank || 0) - (a.rank || 0));
-                if (list.length > 0) db.roles = list;
+            onValue(dbRef('qrp_roles'), (snap) => {
+                if (snap.exists()) {
+                    const list = Object.values(snap.val());
+                    list.sort((a, b) => (b.rank || 0) - (a.rank || 0));
+                    if (list.length > 0) db.roles = list;
+                }
                 renderChrome();
                 renderPage();
-            }, (err) => console.error('Roles snapshot error:', err));
+            }, (err) => console.error('Roles sync error:', err));
 
             // Tags Listener
-            onSnapshot(pubCol('qrp_tags'), (snap) => {
-                const list = snap.docs.map(d => d.data());
-                list.sort((a, b) => (a.order || 99) - (b.order || 99));
-                if (list.length > 0) db.tags = list;
+            onValue(dbRef('qrp_tags'), (snap) => {
+                if (snap.exists()) {
+                    const list = Object.values(snap.val());
+                    list.sort((a, b) => (a.order || 99) - (b.order || 99));
+                    if (list.length > 0) db.tags = list;
+                }
                 renderPage();
-            }, (err) => console.error('Tags snapshot error:', err));
+            }, (err) => console.error('Tags sync error:', err));
 
             // Threads Listener
-            onSnapshot(pubCol('qrp_threads'), (snap) => {
-                const list = snap.docs.map(d => {
-                    const data = d.data();
-                    return {
+            onValue(dbRef('qrp_threads'), (snap) => {
+                if (snap.exists()) {
+                    const list = Object.values(snap.val()).map(data => ({
                         ...data,
-                        replies: Array.isArray(data.replies) ? data.replies : []
-                    };
-                });
-                list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-                db.threads = list;
+                        replies: Array.isArray(data.replies) ? data.replies : (data.replies ? Object.values(data.replies) : [])
+                    }));
+                    list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+                    db.threads = list;
+                } else {
+                    db.threads = [];
+                }
                 renderPage();
-            }, (err) => console.error('Threads snapshot error:', err));
+            }, (err) => console.error('Threads sync error:', err));
 
             // Attendance Listener
-            onSnapshot(pubCol('qrp_attendance'), (snap) => {
+            onValue(dbRef('qrp_attendance'), (snap) => {
                 const attMap = {};
-                snap.docs.forEach(d => {
-                    const data = d.data();
-                    if (data && data.date) {
-                        attMap[data.date] = data.records || {};
-                    }
-                });
+                if (snap.exists()) {
+                    Object.values(snap.val()).forEach(data => {
+                        if (data && data.date) {
+                            attMap[data.date] = data.records || {};
+                        }
+                    });
+                }
                 db.attendance = attMap;
                 if (currentRoute.view === 'attendance-report') {
                     renderPage();
                 }
-            }, (err) => console.error('Attendance snapshot error:', err));
+            }, (err) => console.error('Attendance sync error:', err));
         }
 
         // ============================================================
@@ -1212,15 +1196,15 @@
             if (idx >= 0) db.users[idx] = userObj;
             else db.users.push(userObj);
 
-            if (cloudReady && firebaseUser) {
-                await setDoc(pubDoc('qrp_users', safeDocId(userObj.username)), userObj);
+            if (cloudReady && rtdb) {
+                await set(dbRef('qrp_users', safeDocId(userObj.username)), userObj);
             }
         }
 
         async function cloudDeleteUser(username) {
             db.users = db.users.filter(u => u.username.toLowerCase() !== username.toLowerCase());
-            if (cloudReady && firebaseUser) {
-                await deleteDoc(pubDoc('qrp_users', safeDocId(username)));
+            if (cloudReady && rtdb) {
+                await remove(dbRef('qrp_users', safeDocId(username)));
             }
         }
 
@@ -1229,23 +1213,23 @@
             if (idx >= 0) db.categories[idx] = catObj;
             else db.categories.push(catObj);
 
-            if (cloudReady && firebaseUser) {
-                await setDoc(pubDoc('qrp_categories', catObj.id), catObj);
+            if (cloudReady && rtdb) {
+                await set(dbRef('qrp_categories', catObj.id), catObj);
             }
         }
 
         async function cloudDeleteCategory(catId) {
             db.categories = db.categories.filter(c => c.id !== catId);
-            if (cloudReady && firebaseUser) {
-                await deleteDoc(pubDoc('qrp_categories', catId));
+            if (cloudReady && rtdb) {
+                await remove(dbRef('qrp_categories', catId));
             }
         }
 
         async function cloudSaveRole(roleObj, origName = null) {
             if (origName && origName !== roleObj.name) {
                 db.roles = db.roles.filter(r => r.name !== origName);
-                if (cloudReady && firebaseUser) {
-                    await deleteDoc(pubDoc('qrp_roles', safeDocId(origName)));
+                if (cloudReady && rtdb) {
+                    await remove(dbRef('qrp_roles', safeDocId(origName)));
                 }
                 for (const u of db.users) {
                     if (u.role === origName) {
@@ -1259,8 +1243,8 @@
             else db.roles.push(roleObj);
             db.roles.sort((a, b) => (b.rank || 0) - (a.rank || 0));
 
-            if (cloudReady && firebaseUser) {
-                await setDoc(pubDoc('qrp_roles', safeDocId(roleObj.name)), roleObj);
+            if (cloudReady && rtdb) {
+                await set(dbRef('qrp_roles', safeDocId(roleObj.name)), roleObj);
             }
         }
 
@@ -1272,16 +1256,16 @@
                     await cloudSaveUser(u);
                 }
             }
-            if (cloudReady && firebaseUser) {
-                await deleteDoc(pubDoc('qrp_roles', safeDocId(roleName)));
+            if (cloudReady && rtdb) {
+                await remove(dbRef('qrp_roles', safeDocId(roleName)));
             }
         }
 
         async function cloudSaveTag(tagObj, origName = null) {
             if (origName && origName !== tagObj.name) {
                 db.tags = db.tags.filter(t => t.name !== origName);
-                if (cloudReady && firebaseUser) {
-                    await deleteDoc(pubDoc('qrp_tags', safeDocId(origName)));
+                if (cloudReady && rtdb) {
+                    await remove(dbRef('qrp_tags', safeDocId(origName)));
                 }
                 for (const th of db.threads) {
                     if (th.tag === origName) {
@@ -1294,15 +1278,15 @@
             if (idx >= 0) db.tags[idx] = tagObj;
             else db.tags.push(tagObj);
 
-            if (cloudReady && firebaseUser) {
-                await setDoc(pubDoc('qrp_tags', safeDocId(tagObj.name)), tagObj);
+            if (cloudReady && rtdb) {
+                await set(dbRef('qrp_tags', safeDocId(tagObj.name)), tagObj);
             }
         }
 
         async function cloudDeleteTag(tagName) {
             db.tags = db.tags.filter(t => t.name !== tagName);
-            if (cloudReady && firebaseUser) {
-                await deleteDoc(pubDoc('qrp_tags', safeDocId(tagName)));
+            if (cloudReady && rtdb) {
+                await remove(dbRef('qrp_tags', safeDocId(tagName)));
             }
         }
 
@@ -1311,22 +1295,22 @@
             if (idx >= 0) db.threads[idx] = threadObj;
             else db.threads.unshift(threadObj);
 
-            if (cloudReady && firebaseUser) {
-                await setDoc(pubDoc('qrp_threads', threadObj.id), threadObj);
+            if (cloudReady && rtdb) {
+                await set(dbRef('qrp_threads', threadObj.id), threadObj);
             }
         }
 
         async function cloudDeleteThread(threadId) {
             db.threads = db.threads.filter(t => t.id !== threadId);
-            if (cloudReady && firebaseUser) {
-                await deleteDoc(pubDoc('qrp_threads', threadId));
+            if (cloudReady && rtdb) {
+                await remove(dbRef('qrp_threads', threadId));
             }
         }
 
         async function cloudSaveAttendance(dateStr, recordsObj) {
             db.attendance[dateStr] = recordsObj;
-            if (cloudReady && firebaseUser) {
-                await setDoc(pubDoc('qrp_attendance', dateStr), {
+            if (cloudReady && rtdb) {
+                await set(dbRef('qrp_attendance', dateStr), {
                     date: dateStr,
                     records: recordsObj,
                     updatedAt: Date.now()
